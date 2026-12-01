@@ -86,14 +86,23 @@ private:
     // 다이어리에 로그인할 때 사용할 비밀번호를 메모리에 보관함
     string login_password;
 
+    // 로그인 비밀번호 원문 대신 설정 파일과 비교할 검증값을 보관함
+    string login_password_verifier;
+
     // 선택한 본인 확인 질문의 번호를 1부터 5까지 저장함
     int question_number = 0;
 
     // 사용자가 설정한 본인 확인 답변을 보관함
     string security_answer;
 
+    // 본인 확인 답변 원문 대신 설정 파일과 비교할 검증값을 보관함
+    string security_answer_verifier;
+
     // 잠긴 다이어리 복구에 사용할 숫자 네 자리 마스터키를 보관함
     string master_key;
+
+    // 마스터키 원문 대신 설정 파일과 비교할 검증값을 보관함
+    string master_key_verifier;
 
     // 현재 프로그램 실행 중에 사용할 공통 다이어리 비밀키를 보관함
     // 프로그램이 종료되면 메모리에서 사라지고 설정 파일에는 원문을 저장하지 않음
@@ -101,6 +110,9 @@ private:
 
     // 비밀키 원문 대신 저장해 두고 나중에 입력값이 같은지 비교할 검증값을 보관함
     string diary_key_verifier;
+
+    // 예전 설정 파일을 새 형식으로 한 번 바꿔야 하는지 표시함
+    bool settings_need_migration = false;
 
     // 문자열의 모든 문자가 허용한 ASCII 영문자, 숫자, 기호인지 확인함
     bool ContainsOnlyAllowedCharacters(const string& text) const {
@@ -153,11 +165,10 @@ private:
         return true;
     }
 
-    // FNV-1a라는 정해진 계산으로 비밀키의 검증값을 만듦
-    // 같은 비밀키는 항상 같은 검증값이 되므로 저장값과 비교할 때 사용함
-    // 암호화나 안전한 비밀번호 해시가 아니며 서로 다른 키가 같은 값이 될 가능성도 있음을 기억함
-    // 입력한 다이어리 비밀키가 저장된 키와 같은지 비교하기 위한 검증값을 계산함
-    string CalculateDiaryKeyVerifier(const string& key) const {
+    // FNV-1a 계산으로 입력 문자열의 검증값을 만듦
+    // 같은 입력은 같은 검증값이 되므로 원문 대신 저장해 입력값을 비교할 때 사용함
+    // 암호화나 안전한 비밀번호 해시는 아니며 서로 다른 입력이 같은 값이 될 수도 있음
+    string CalculateVerifier(const string& text) const {
         // FNV-1a 64비트 계산을 시작할 때 사용하는 고정 기준값으로 사용함
         // 이 숫자는 비밀키나 논스가 아니라 검증값 계산의 시작점으로 사용함
         // 숫자 끝의 ULL은 이 정수를 unsigned long long 형식으로 다루도록 지정함
@@ -171,11 +182,11 @@ private:
         // 검증 계산을 FNV-1a의 시작 기준값에서 시작함
         unsigned long long verifier = FNV_OFFSET_BASIS;
 
-        // 비밀키를 이루는 각 글자를 순서대로 검증 계산에 반영함
-        for (string::size_type i = 0; i < key.length(); i++) {
+        // 입력 문자열을 이루는 각 글자를 순서대로 검증 계산에 반영함
+        for (string::size_type i = 0; i < text.length(); i++) {
             // 현재 글자 값을 검증값과 XOR 연산하여 반영함
             // XOR는 두 비트가 다르면 1, 같으면 0으로 계산하는 비트 연산임
-            verifier ^= static_cast<unsigned char>(key[i]);
+            verifier ^= static_cast<unsigned char>(text[i]);
 
             // 정해진 FNV 상수를 곱해 다음 글자에 영향을 주도록 값의 비트를 섞음
             // unsigned 정수의 범위를 넘으면 2의 64제곱을 기준으로 값이 순환함
@@ -231,7 +242,7 @@ private:
             cout << "답변을 입력하세요: ";
             getline(cin, input_answer);
 
-            if (input_answer == security_answer) {
+            if (CalculateVerifier(input_answer) == security_answer_verifier) {
                 cout << "본인 확인에 성공했습니다.\n";
                 security_log.Record("본인 확인 답변", "성공");
                 return true;
@@ -247,9 +258,8 @@ private:
 
 public:
     // 설정 파일에서 저장해 둔 설정 정보를 정해진 순서대로 불러옴
-    // 파일의 줄 순서는 로그인 비밀번호, 질문 번호, 답변, 마스터키, 다이어리 비밀키 검증값으로 정함
-    // 현재 코드는 다이어리 비밀키 원문 대신 검증값만 저장하고 불러옴
-    // 로그인 비밀번호, 본인 확인 답변, 마스터키는 현재 설정 파일에 입력한 문자열 그대로 저장함
+    // 새 파일은 형식 표시, 로그인 검증값, 질문 번호, 답변 검증값, 마스터키 검증값, 다이어리 키 검증값 순서로 저장함
+    // 예전 설정 파일은 원문을 읽어 검증값으로 바꾼 뒤 새 형식으로 다시 저장함
     bool LoadSettings() {
         // 설정 파일을 읽기 모드로 엶
         ifstream input_file(SETTINGS_FILE);
@@ -259,38 +269,58 @@ public:
             return false;
         }
 
-        // 첫 번째 줄에서 로그인 비밀번호를 읽으며 없거나 빈 값이면 설정 불러오기를 실패 처리함
-        if (!getline(input_file, login_password) || login_password == "") {
+        // 첫 번째 줄을 읽어 새 형식인지 예전 원문 형식인지 확인함
+        string first_line;
+        if (!getline(input_file, first_line) || first_line == "") {
             return false;
         }
 
-        // 두 번째 줄은 본인 확인 질문 번호를 문자열로 읽은 뒤 정수 값으로 바꿈
         string saved_question_number;
-        if (getline(input_file, saved_question_number)) {
-            if (saved_question_number == "1") question_number = 1;
-            else if (saved_question_number == "2") question_number = 2;
-            else if (saved_question_number == "3") question_number = 3;
-            else if (saved_question_number == "4") question_number = 4;
-            else if (saved_question_number == "5") question_number = 5;
+        if (first_line == "DIARY_SETTINGS_V2") {
+            // 새 형식 파일에서는 로그인 비밀번호 검증값을 읽음
+            if (!getline(input_file, login_password_verifier) || login_password_verifier == "") {
+                return false;
+            }
 
-            // 다음 줄에서 본인 확인 답변을 읽음
-            getline(input_file, security_answer);
+            // 질문 번호와 나머지 검증값을 정해진 순서로 읽음
+            if (!getline(input_file, saved_question_number) ||
+                !getline(input_file, security_answer_verifier) ||
+                !getline(input_file, master_key_verifier) ||
+                !getline(input_file, diary_key_verifier)) {
+                return false;
+            }
+        } else {
+            // 예전 형식에서는 첫 줄이 로그인 비밀번호 원문이므로 메모리에서 검증값으로 바꿈
+            login_password = first_line;
+            login_password_verifier = CalculateVerifier(login_password);
 
-            // 그 다음 줄에서 마스터키를 읽음
-            getline(input_file, master_key);
+            if (!getline(input_file, saved_question_number) ||
+                !getline(input_file, security_answer) ||
+                !getline(input_file, master_key) ||
+                !getline(input_file, diary_key_verifier)) {
+                return false;
+            }
 
-            // 마지막 줄에서 다이어리 비밀키 검증값을 읽음
-            // 이전 설정 파일처럼 이 줄이 없으면 빈 값으로 남아 초기 설정에서 새로 입력받음
-            getline(input_file, diary_key_verifier);
+            // 예전 원문 설정을 다음 저장 때 검증값 형식으로 덮어쓰도록 표시함
+            security_answer_verifier = CalculateVerifier(security_answer);
+            master_key_verifier = CalculateVerifier(master_key);
+            settings_need_migration = true;
         }
+
+        // 질문 번호 문자를 해당 번호 값으로 바꿈
+        if (saved_question_number == "1") question_number = 1;
+        else if (saved_question_number == "2") question_number = 2;
+        else if (saved_question_number == "3") question_number = 3;
+        else if (saved_question_number == "4") question_number = 4;
+        else if (saved_question_number == "5") question_number = 5;
 
         // 파일의 주요 설정을 읽었으므로 성공 처리함
         return true;
     }
 
     // 설정 정보를 정해진 줄 순서대로 설정 파일에 저장함
-    // 다이어리 비밀키 원문 대신 검증값을 저장함
-    bool SaveSettings() const {
+    // 비밀번호, 답변, 마스터키, 다이어리 비밀키의 원문 대신 검증값을 저장함
+    bool SaveSettings() {
         // 같은 이름의 설정 파일을 쓰기 모드로 엶
         // 기존 내용은 새 설정으로 덮어씀
         ofstream output_file(SETTINGS_FILE);
@@ -300,25 +330,35 @@ public:
             return false;
         }
 
-        // 첫 번째 줄에 로그인 비밀번호를 씀
-        output_file << login_password << '\n';
+        // 첫 번째 줄에 새 설정 형식 표시를 씀
+        output_file << "DIARY_SETTINGS_V2" << '\n';
 
-        // 두 번째 줄에 본인 확인 질문 번호를 씀
+        // 두 번째 줄에 로그인 비밀번호 검증값을 씀
+        output_file << login_password_verifier << '\n';
+
+        // 세 번째 줄에 본인 확인 질문 번호를 씀
         output_file << question_number << '\n';
 
-        // 세 번째 줄에 본인 확인 답변을 씀
-        output_file << security_answer << '\n';
+        // 네 번째 줄에 본인 확인 답변 검증값을 씀
+        output_file << security_answer_verifier << '\n';
 
-        // 네 번째 줄에 마스터키를 씀
-        output_file << master_key << '\n';
+        // 다섯 번째 줄에 마스터키 검증값을 씀
+        output_file << master_key_verifier << '\n';
 
-        // 다섯 번째 줄에 다이어리 비밀키 원문 대신 검증값을 씀
+        // 여섯 번째 줄에 다이어리 비밀키 검증값을 씀
         output_file << diary_key_verifier << '\n';
 
         if (!output_file) {
             cout << "설정 정보를 파일에 저장하지 못했습니다.\n";
             return false;
         }
+
+        settings_need_migration = false;
+
+        // 인증에는 검증값만 필요하므로 메모리에서도 원문을 비움
+        login_password = "";
+        security_answer = "";
+        master_key = "";
 
         return true;
     }
@@ -357,6 +397,7 @@ public:
 
             if (password == confirm_password) {
                 login_password = password;
+                login_password_verifier = CalculateVerifier(password);
                 cout << "로그인 비밀번호 설정이 완료되었습니다.\n";
                 return true;
             }
@@ -397,6 +438,7 @@ public:
             getline(cin, security_answer);
 
             if (security_answer != "") {
+                security_answer_verifier = CalculateVerifier(security_answer);
                 cout << "본인 확인 질문과 답변이 설정되었습니다.\n";
                 return true;
             }
@@ -423,6 +465,7 @@ public:
 
             if (key == confirm_key) {
                 master_key = key;
+                master_key_verifier = CalculateVerifier(key);
                 cout << "마스터키 설정이 완료되었습니다.\n";
                 return true;
             }
@@ -462,7 +505,7 @@ public:
                 continue;
             }
 
-            if (key == login_password) {
+            if (CalculateVerifier(key) == login_password_verifier) {
                 cout << "로그인 비밀번호와 다른 값으로 설정하세요.\n";
                 continue;
             }
@@ -472,7 +515,7 @@ public:
 
             if (key == confirm_key) {
                 diary_secret_key = key;
-                diary_key_verifier = CalculateDiaryKeyVerifier(key);
+                diary_key_verifier = CalculateVerifier(key);
                 cout << "공통 다이어리 비밀키 설정이 완료되었습니다.\n";
                 return true;
             }
@@ -498,7 +541,7 @@ public:
             cout << "다이어리 공통 비밀키를 입력하세요: ";
             getline(cin, input_key);
 
-            if (CalculateDiaryKeyVerifier(input_key) == diary_key_verifier) {
+            if (CalculateVerifier(input_key) == diary_key_verifier) {
                 diary_secret_key = input_key;
                 security_log.Record("다이어리 비밀키 확인", "성공");
                 cout << "다이어리 비밀키가 확인되었습니다.\n";
@@ -522,14 +565,18 @@ public:
     // 최초 설정 흐름에서 필요한 항목을 정해진 순서로 입력받고 설정 파일에 저장함
     bool SetupInitialSettings() {
         // 각 설정이 이미 준비되었는지 확인해 초기 설정을 다시 진행할지 결정함
-        bool needs_login_password = (login_password == "");
-        bool needs_security_answer = (question_number < 1 || question_number > 5 || security_answer == "");
-        bool needs_master_key = !IsFourDigitMasterKey(master_key);
+        bool needs_login_password = (login_password_verifier == "");
+        bool needs_security_answer = (question_number < 1 || question_number > 5 || security_answer_verifier == "");
+        bool needs_master_key = (master_key_verifier == "");
         bool needs_diary_secret_key = (diary_key_verifier == "");
 
         // 네 가지 설정이 모두 존재하면 초기 설정 화면을 건너뜀
         if (!needs_login_password && !needs_security_answer &&
             !needs_master_key && !needs_diary_secret_key) {
+            // 예전 설정 파일을 불러온 경우 검증값 형식으로 한 번 저장해 원문을 지움
+            if (settings_need_migration) {
+                return SaveSettings();
+            }
             return true;
         }
 
@@ -583,22 +630,22 @@ public:
         if (diary_key_verifier == "") {
             return false;
         }
-        return CalculateDiaryKeyVerifier(input_key) == diary_key_verifier;
+        return CalculateVerifier(input_key) == diary_key_verifier;
     }
 
     // 입력한 마스터키가 저장된 값과 같은지 확인함
     bool CheckMasterKey(const string& input_key) const {
-        return input_key == master_key;
+        return CalculateVerifier(input_key) == master_key_verifier;
     }
 
     // 로그인 비밀번호의 검증값을 이용해 계정별 다이어리 파일 이름을 만듦
     string GetDiaryFileName() const {
-        return "diary_" + CalculateDiaryKeyVerifier(login_password) + ".txt";
+        return "diary_" + login_password_verifier + ".txt";
     }
 
     // 전달된 문자열이 저장된 로그인 비밀번호와 같은지 확인함
     bool CheckLoginPassword(const string& input) const {
-        return input == login_password;
+        return CalculateVerifier(input) == login_password_verifier;
     }
 
     // 로그인 비밀번호와 본인 확인 절차를 실행하고 각 시도를 로그에 기록함
@@ -627,6 +674,7 @@ public:
 
         return true;
     }
+
 
 };
 

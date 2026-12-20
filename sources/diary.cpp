@@ -1330,7 +1330,7 @@ private:
         }
 
         string answer;
-        cout << "정말 삭제할까요? (y/n): ";
+        cout << "정말 삭제할까요? 삭제한 다이어리는 복구가 불가능하며 해당 다이어리 번호 또한 다시 사용할 수 없습니다. (y/n): ";
         getline(cin, answer);
         if (answer != "y" && answer != "Y") {
             cout << "삭제를 취소했습니다.\n";

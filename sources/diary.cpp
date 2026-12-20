@@ -3,8 +3,10 @@
 #include <string>   // 문자열 자료형을 사용함
 #include <vector>   // 여러 다이어리 항목을 순서대로 저장함
 #include <sstream>  // 숫자 형태의 검증값을 문자열로 바꿈
-#include <cstdlib>  // 난수 생성 함수를 사용함
-#include <ctime>    // 난수 초기값에 현재 시간을 사용함
+#include <cstdlib>  // 난수 생성과 운영체제 계정 이름 확인에 사용함
+#include <ctime>    // 로그 시각과 난수 초기값에 현재 시간을 사용함
+#include <stdexcept> // 문자열 숫자 변환에서 발생하는 예외를 처리함
+#include <limits>   // 다이어리 번호가 정수 범위를 넘는지 확인함
 
 using namespace std;
 
@@ -20,8 +22,39 @@ const int MAX_ATTEMPTS = 5;
 // 마스터키 입력에 허용할 최대 횟수를 정함
 const int MAX_MASTER_ATTEMPTS = 3;
 
-// 로그인과 초기 설정, 본인 확인, 마스터키, 공통 다이어리 비밀키를 관리하는 클래스로 사용함
-// 설정 정보의 저장과 불러오기 및 로그인 인증을 담당함
+// 현재 시각을 보안 로그에 저장할 문자열로 변환함
+string GetCurrentTimestamp() {
+    time_t current_time = time(0);
+    const char* time_text = ctime(&current_time);
+
+    if (time_text == 0) {
+        return "시간 확인 실패";
+    }
+
+    string timestamp = time_text;
+    if (timestamp != "" && timestamp[timestamp.length() - 1] == '\n') {
+        timestamp.erase(timestamp.length() - 1);
+    }
+    return timestamp;
+}
+
+// 현재 프로그램을 실행한 운영체제 계정 이름을 확인함
+// 이 이름은 로컬 실행 계정이며 외부 접속 IP와 구분함
+string GetOperatingSystemUser() {
+    const char* user_name = getenv("USERNAME");
+
+    // Windows 계정 이름을 읽지 못하면 다른 운영체제의 환경 변수도 확인함
+    if (user_name == 0 || user_name[0] == '\0') {
+        user_name = getenv("USER");
+    }
+
+    if (user_name == 0 || user_name[0] == '\0') {
+        return "알 수 없음";
+    }
+
+    return string(user_name);
+}
+
 // 주요 보안 동작을 순번과 함께 파일에 기록하고 조회하는 클래스임
 class SecurityLogger {
 private:
@@ -45,8 +78,9 @@ public:
         LoadNextLogNumber();
     }
 
-    // 동작 종류, 결과, 관련 항목 번호를 한 줄로 로그 파일에 덧붙임
-    void Record(const string& action, const string& result, int entry_number = 0) {
+    // 시각, 운영체제 계정, 동작, 결과, 시도 횟수, 관련 항목 번호를 로그 파일에 덧붙임
+    void Record(const string& action, const string& result, int entry_number = 0,
+                int attempt_number = 0, int max_attempts = 0) {
         ofstream output_file(LOG_FILE, ios::app);
 
         if (!output_file.is_open()) {
@@ -55,18 +89,45 @@ public:
         }
 
         output_file << next_log_number << " | "
+                    << GetCurrentTimestamp() << " | "
+                    << "LOCAL 계정 " << GetOperatingSystemUser() << " | "
                     << action << " | "
-                    << result << " | "
-                    << entry_number << '\n';
+                    << result << " | ";
 
+        // 인증 시도와 관련된 로그에만 현재 시도 횟수를 기록함
+        if (max_attempts > 0) {
+            output_file << attempt_number << "/" << max_attempts;
+        } else {
+            output_file << "-";
+        }
+
+        output_file << " | ";
+
+        // 항목 번호가 없는 로그인 로그는 0 대신 -로 표시함
+        if (entry_number > 0) {
+            output_file << entry_number;
+        } else {
+            output_file << "-";
+        }
+        output_file << '\n';
+
+        // 파일을 닫은 뒤 실제 저장 결과를 확인함
+        output_file.close();
         if (output_file) {
             next_log_number++;
+        } else {
+            cout << "보안 로그를 저장하지 못했습니다.\n";
         }
     }
 
     // 저장된 로그를 처음부터 순서대로 화면에 출력함
     void ShowLogs() const {
         ifstream input_file(LOG_FILE);
+        if (!input_file.is_open()) {
+            cout << "보안 로그 파일을 열 수 없습니다.\n";
+            return;
+        }
+
         string saved_line;
         bool has_log = false;
 
@@ -78,9 +139,15 @@ public:
         if (!has_log) {
             cout << "저장된 보안 로그가 없습니다.\n";
         }
+
+        if (input_file.bad()) {
+            cout << "보안 로그 파일을 읽는 중 오류가 발생했습니다.\n";
+        }
     }
 };
 
+// 로그인과 초기 설정, 본인 확인, 마스터키, 공통 다이어리 비밀키를 관리함
+// 설정 정보의 저장과 불러오기 및 로그인 인증을 담당함
 class LoginManager {
 private:
     // 다이어리에 로그인할 때 사용할 비밀번호를 메모리에 보관함
@@ -169,6 +236,7 @@ private:
     // 같은 입력은 같은 검증값이 되므로 원문 대신 저장해 입력값을 비교할 때 사용함
     // 암호화나 안전한 비밀번호 해시는 아니며 서로 다른 입력이 같은 값이 될 수도 있음
     string CalculateVerifier(const string& text) const {
+        // FNV-1a는 입력값 비교용 검증 계산이며 암호화용 비밀번호 해시와 구분해 사용함
         // FNV-1a 64비트 계산을 시작할 때 사용하는 고정 기준값으로 사용함
         // 이 숫자는 비밀키나 논스가 아니라 검증값 계산의 시작점으로 사용함
         // 숫자 끝의 ULL은 이 정수를 unsigned long long 형식으로 다루도록 지정함
@@ -220,11 +288,11 @@ private:
 
             if (CheckLoginPassword(input_password)) {
                 cout << "비밀번호가 확인되었습니다.\n";
-                security_log.Record(log_action, "성공");
+                security_log.Record(log_action, "성공", 0, attempt, MAX_ATTEMPTS);
                 return true;
             }
 
-            security_log.Record(log_action, "실패");
+            security_log.Record(log_action, "실패", 0, attempt, MAX_ATTEMPTS);
             cout << "비밀번호가 틀렸습니다. 남은 횟수: "
                  << MAX_ATTEMPTS - attempt << "회\n";
         }
@@ -244,11 +312,11 @@ private:
 
             if (CalculateVerifier(input_answer) == security_answer_verifier) {
                 cout << "본인 확인에 성공했습니다.\n";
-                security_log.Record("본인 확인 답변", "성공");
+                security_log.Record("본인 확인 답변", "성공", 0, attempt, MAX_ATTEMPTS);
                 return true;
             }
 
-            security_log.Record("본인 확인 답변", "실패");
+            security_log.Record("본인 확인 답변", "실패", 0, attempt, MAX_ATTEMPTS);
             cout << "답변이 틀렸습니다. 남은 횟수: "
                  << MAX_ATTEMPTS - attempt << "회\n";
         }
@@ -348,6 +416,8 @@ public:
         // 여섯 번째 줄에 다이어리 비밀키 검증값을 씀
         output_file << diary_key_verifier << '\n';
 
+        // 버퍼의 내용까지 디스크에 기록되도록 파일을 닫은 뒤 결과를 확인함
+        output_file.close();
         if (!output_file) {
             cout << "설정 정보를 파일에 저장하지 못했습니다.\n";
             return false;
@@ -543,17 +613,21 @@ public:
 
             if (CalculateVerifier(input_key) == diary_key_verifier) {
                 diary_secret_key = input_key;
-                security_log.Record("다이어리 비밀키 확인", "성공");
+                security_log.Record("다이어리 비밀키 확인", "성공",
+                                    0, attempt, MAX_ATTEMPTS);
                 cout << "다이어리 비밀키가 확인되었습니다.\n";
                 return true;
             }
 
-            security_log.Record("다이어리 비밀키 확인", "실패");
+            security_log.Record("다이어리 비밀키 확인", "실패",
+                                0, attempt, MAX_ATTEMPTS);
             cout << "비밀키가 틀렸습니다. 남은 횟수: "
                  << MAX_ATTEMPTS - attempt << "회\n";
         }
 
         cout << "비밀키 확인에 실패했습니다. 다이어리 작성을 취소합니다.\n";
+        security_log.Record("다이어리 비밀키 확인", "5회 실패로 작성 차단",
+                            0, MAX_ATTEMPTS, MAX_ATTEMPTS);
         return false;
     }
 
@@ -660,7 +734,8 @@ public:
         cout << "\n비밀번호 입력 5회 실패. 본인 확인을 진행합니다.\n";
         if (!VerifySecurityAnswer(security_log)) {
             cout << "본인 확인 5회 실패로 다이어리 접근을 차단합니다.\n";
-            security_log.Record("로그인 접근", "본인 확인 실패로 차단");
+            security_log.Record("로그인 접근", "본인 확인 실패로 차단",
+                                0, MAX_ATTEMPTS, MAX_ATTEMPTS);
             return false;
         }
 
@@ -668,7 +743,8 @@ public:
         if (!EnterPassword("로그인 비밀번호를 다시 입력하세요: ",
                            security_log, "로그인 비밀번호 재입력")) {
             cout << "비밀번호 재입력 5회 실패로 다이어리 접근을 차단합니다.\n";
-            security_log.Record("로그인 접근", "재입력 실패로 차단");
+            security_log.Record("로그인 접근", "재입력 실패로 차단",
+                                0, MAX_ATTEMPTS, MAX_ATTEMPTS);
             return false;
         }
 
@@ -702,6 +778,7 @@ int GetHexValue(char character) {
 }
 
 // 공통 비밀키와 논스에 따른 학습용 계산으로 본문을 16진수 암호문으로 바꿈
+// 논스는 비밀키가 아니며 복호화에 다시 사용할 수 있도록 암호문과 함께 저장함
 string EncryptContent(const string& plain_content, const string& secret_key, int nonce) {
     const string hex_digits = "0123456789ABCDEF";
     string encrypted_text;
@@ -854,14 +931,46 @@ private:
         string saved_ciphertext;
 
         // 파일에서 번호, 제목, 논스, 암호문, 잠금 상태 순서로 읽음
-        while (input_file >> saved_number) {
+        bool file_format_error = false;
+        while (true) {
+            if (!(input_file >> saved_number)) {
+                // 정상적으로 파일 끝에 도달한 경우와 잘못된 번호를 읽은 경우를 구분함
+                if (!input_file.eof() || input_file.bad()) {
+                    file_format_error = true;
+                }
+                break;
+            }
+
+            if (saved_number <= 0 || saved_number == numeric_limits<int>::max()) {
+                file_format_error = true;
+                break;
+            }
+
             input_file.ignore();
-            if (!getline(input_file, saved_title)) break;
-            if (!(input_file >> saved_nonce)) break;
+            if (!getline(input_file, saved_title)) {
+                file_format_error = true;
+                break;
+            }
+            if (!(input_file >> saved_nonce) || saved_nonce <= 0) {
+                file_format_error = true;
+                break;
+            }
             input_file.ignore();
-            if (!getline(input_file, saved_ciphertext)) break;
-            if (!(input_file >> saved_locked)) break;
+            if (!getline(input_file, saved_ciphertext) || saved_ciphertext == "") {
+                file_format_error = true;
+                break;
+            }
+            if (!(input_file >> saved_locked) ||
+                (saved_locked != 0 && saved_locked != 1)) {
+                file_format_error = true;
+                break;
+            }
             input_file.ignore();
+
+            if (saved_title == "") {
+                file_format_error = true;
+                break;
+            }
 
             entries.push_back(DiaryEntry(saved_number, saved_title,
                                          saved_ciphertext, saved_nonce,
@@ -869,6 +978,11 @@ private:
             if (saved_number >= next_entry_number) {
                 next_entry_number = saved_number + 1;
             }
+        }
+
+        if (file_format_error) {
+            cout << "다이어리 파일 형식이 올바르지 않습니다. 읽을 수 있는 항목까지만 불러왔습니다.\n";
+            security_log.Record("다이어리 불러오기", "파일 형식 오류");
         }
 
         if (!entries.empty()) {
@@ -892,6 +1006,8 @@ private:
             output_file << (entries[i].IsLocked() ? 1 : 0) << '\n';
         }
 
+        // 버퍼의 내용까지 디스크에 기록되도록 파일을 닫은 뒤 결과를 확인함
+        output_file.close();
         if (!output_file) {
             cout << "다이어리 정보를 저장하지 못했습니다.\n";
             return false;
@@ -899,20 +1015,34 @@ private:
         return true;
     }
 
-    // 문자열 번호 입력을 확인하고 숫자 변수에 저장함
+    // 문자열 번호를 검사하고 숫자로 바꾸며 범위 오류 예외를 처리함
     bool ConvertToNumber(const string& text, int& number) const {
         if (text == "") {
             return false;
         }
 
-        number = 0;
-        for (int i = 0; i < text.length(); i++) {
+        // 메뉴 입력은 숫자로만 이루어졌는지 먼저 확인함
+        for (string::size_type i = 0; i < text.length(); i++) {
             if (text[i] < '0' || text[i] > '9') {
                 return false;
             }
-            number = number * 10 + (text[i] - '0');
         }
-        return true;
+
+        try {
+            string::size_type converted_length = 0;
+            int converted_number = stoi(text, &converted_length);
+
+            if (converted_length != text.length() || converted_number <= 0) {
+                return false;
+            }
+
+            number = converted_number;
+            return true;
+        } catch (const invalid_argument&) {
+            return false;
+        } catch (const out_of_range&) {
+            return false;
+        }
     }
 
     // 항목 번호에 해당하는 vector 위치를 찾아 반환하고 없으면 -1을 반환함
@@ -925,7 +1055,9 @@ private:
         return -1;
     }
 
-    // 현재 목록에 이미 저장된 논스와 겹치지 않는 난수를 만듦
+    // rand가 만드는 의사난수를 만들고 현재 다이어리 목록과 값이 겹치면 다시 뽑음
+    // rand는 보안용 난수 생성기가 아니며 이 프로젝트의 논스는 학습용으로 사용함
+    // 논스는 암호문 변환을 다르게 하는 공개값이며 비밀키 역할을 하지 않음
     int GenerateNonce() const {
         int nonce = rand() % 1000000 + 1;
         bool duplicate = true;
@@ -952,16 +1084,19 @@ private:
             getline(cin, input_key);
 
             if (login_manager.CheckMasterKey(input_key)) {
-                security_log.Record(action, "마스터키 성공", entry_number);
+                security_log.Record(action, "마스터키 성공", entry_number,
+                                    attempt, MAX_MASTER_ATTEMPTS);
                 return true;
             }
 
-            security_log.Record(action, "마스터키 실패", entry_number);
+            security_log.Record(action, "마스터키 실패", entry_number,
+                                attempt, MAX_MASTER_ATTEMPTS);
             cout << "마스터키가 틀렸습니다. 남은 횟수: "
                  << MAX_MASTER_ATTEMPTS - attempt << "회\n";
         }
 
-        security_log.Record(action, "접근 차단", entry_number);
+        security_log.Record(action, "접근 차단", entry_number,
+                            MAX_MASTER_ATTEMPTS, MAX_MASTER_ATTEMPTS);
         return false;
     }
 
@@ -984,6 +1119,12 @@ private:
     void AddDiary() {
         string title;
         string content;
+
+        if (next_entry_number >= numeric_limits<int>::max()) {
+            cout << "다이어리 번호가 정수 범위에 도달해 새 항목을 만들 수 없습니다.\n";
+            security_log.Record("다이어리 작성", "항목 번호 범위 초과");
+            return;
+        }
 
         if (!login_manager.EnsureDiarySecretKeyForSession(security_log)) {
             return;
@@ -1065,12 +1206,14 @@ private:
             getline(cin, input_key);
 
             if (login_manager.CheckDiarySecretKey(input_key)) {
-                security_log.Record("다이어리 비밀키", "성공", entry_number);
+                security_log.Record("다이어리 비밀키", "성공", entry_number,
+                                    attempt, MAX_ATTEMPTS);
                 if (DecryptContent(entries[index].GetEncryptedContent(),
                                    input_key, entries[index].GetNonce(),
                                    plain_content)) {
                     cout << "\n[복호화된 본문]\n" << plain_content << '\n';
-                    security_log.Record("다이어리 복호화", "성공", entry_number);
+                    security_log.Record("다이어리 복호화", "성공", entry_number,
+                                        attempt, MAX_ATTEMPTS);
                     return;
                 }
 
@@ -1079,7 +1222,8 @@ private:
                 return;
             }
 
-            security_log.Record("다이어리 비밀키", "실패", entry_number);
+            security_log.Record("다이어리 비밀키", "실패", entry_number,
+                                attempt, MAX_ATTEMPTS);
             cout << "비밀키가 틀렸습니다. 남은 횟수: "
                  << MAX_ATTEMPTS - attempt << "회\n";
         }
@@ -1200,10 +1344,8 @@ private:
         }
 
         vector<DiaryEntry> previous_entries = entries;
-        for (int i = index; i < entries.size() - 1; i++) {
-            entries[i] = entries[i + 1];
-        }
-        entries.pop_back();
+        // vector의 erase가 선택한 항목을 제거하고 뒤의 항목을 앞으로 이동시킴
+        entries.erase(entries.begin() + index);
 
         if (!SaveDiaries()) {
             entries = previous_entries;
